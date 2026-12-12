@@ -1,0 +1,307 @@
+spec:
+  description: Build on the build runner and deploy to a standalone Docker host through its own protected runner.
+  inputs:
+    container:
+      description: Container whose health decides whether the deploy succeeded (container_name in the compose file).
+    runner_tag:
+      description: Tag of the deploy runner on the target host. That runner must be protected.
+      default: vps
+    compose_file:
+      description: Compose file in the repo, copied to app_dir on the host. Its app image must be ${REGISTRY_IMAGE}:${APP_VERSION}.
+      default: docker-compose.vps.yml
+    app_dir:
+      description: Directory on the host that holds .env and receives the compose file.
+      default: /srv/apps/$CI_PROJECT_NAME
+    network:
+      description: External Docker network that must exist on the host. Empty = no check.
+      default: apps-network
+    health_timeout:
+      description: Seconds to wait for the container to become healthy before rolling back.
+      type: number
+      default: 300
+    deploy:
+      description: manual = click to deploy main; auto = every push to main deploys.
+      options: [manual, auto]
+      default: manual
+    environment:
+      description: GitLab environment name for the deploy job.
+      default: production
+    environment_url:
+      description: Optional URL shown on the environment page.
+      default: ""
+    test_command:
+      description: Optional test command, run in test_image before the build. Empty = no test job.
+      default: ""
+    test_image:
+      default: alpine:3.22
+    dockerfile:
+      default: Dockerfile
+    context:
+      default: "."
+    secret_scan:
+      type: boolean
+      default: true
+---
+# Flow: push main -> vps:build (build runner, pushes $CI_REGISTRY_IMAGE:<sha8> over the LAN)
+#       -> vps:deploy (runner on the host: pull <sha8> with the job token, compose up, wait for
+#       health, roll back to the previous image if it never gets healthy).
+# Registry credentials live in a per-job DOCKER_CONFIG that is deleted afterwards; nothing is
+# stored on the host.
+
+variables:
+  VPS_CONTAINER: $[[ inputs.container ]]
+  VPS_COMPOSE_FILE: $[[ inputs.compose_file ]]
+  VPS_APP_DIR: $[[ inputs.app_dir ]]
+  VPS_NETWORK: $[[ inputs.network ]]
+  VPS_HEALTH_TIMEOUT: "$[[ inputs.health_timeout ]]"
+  VPS_DEPLOY_MODE: $[[ inputs.deploy ]]
+  VPS_TEST_COMMAND: $[[ inputs.test_command ]]
+  VPS_SECRET_SCAN: "$[[ inputs.secret_scan ]]"
+
+.vps-no-mr-pipeline:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+
+vps:secret-scan:
+  stage: test
+  image:
+    name: trufflesecurity/trufflehog:3.93.4
+    entrypoint: [""]
+  # General runner: the scan needs no buildkit privileges and should not wait for a build slot.
+  tags: [docker]
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - |
+      if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+         && git cat-file -e "$CI_COMMIT_BEFORE_SHA" 2>/dev/null; then
+        trufflehog git file://. --since-commit "$CI_COMMIT_BEFORE_SHA" --only-verified --fail --no-update
+      else
+        trufflehog filesystem . --only-verified --fail --no-update
+      fi
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $CI_COMMIT_BRANCH && $VPS_SECRET_SCAN == "true"
+
+vps:test:
+  stage: test
+  image: $[[ inputs.test_image ]]
+  tags: [build]
+  script:
+    - sh -c "$VPS_TEST_COMMAND"
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $VPS_TEST_COMMAND == null || $VPS_TEST_COMMAND == ""
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+# Same build as app.yml: rootless BuildKit on the build runner. That runner resolves
+# $CI_REGISTRY to the LAN endpoint, so the push never crosses Cloudflare (~100 MB upload limit).
+vps:build:
+  stage: test   # same stage as its needs, like app.yml; works with the default stages
+  image:
+    name: moby/buildkit:v0.16.0-rootless
+    entrypoint: [""]
+  tags: [build]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    # local: keep BuildKit state in the runner's /cache volume (one per project, runner slot and
+    #        protected/unprotected ref), plus the registry cache; registry: registry cache only;
+    #        none: no cache at all. Set as a pipeline variable to compare.
+    VPS_BUILD_CACHE: local
+  needs:
+    - {job: "vps:test", optional: true}
+    - {job: "vps:secret-scan", optional: true}
+  script:
+    - |
+      set -e
+      mkdir -p ~/.config/buildkit
+      {
+        if [ -f /etc/mci/gitlab-registry-ca.crt ]; then
+          printf '[registry."%s"]\n  ca = ["/etc/mci/gitlab-registry-ca.crt"]\n' "$CI_REGISTRY"
+        fi
+        # Bounds the local cache; the oldest records go first.
+        printf '[worker.oci]\n  gc = true\n  gckeepstorage = "3GB"\n'
+      } > ~/.config/buildkit/buildkitd.toml
+      if [ "$VPS_BUILD_CACHE" = local ] && [ -d /cache ] && [ -w /cache ]; then
+        mkdir -p /cache/buildkit
+        export BUILDKITD_FLAGS="$BUILDKITD_FLAGS --root /cache/buildkit"
+        echo "==> local BuildKit cache: /cache/buildkit ($(du -sh /cache/buildkit 2>/dev/null | cut -f1))"
+      fi
+      DF="$[[ inputs.dockerfile ]]"
+      PUSH=false
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        [ -n "$CI_REGISTRY_IMAGE" ] || { echo "ERROR: turn on the Container Registry (Settings > General > Visibility)"; exit 1; }
+        PUSH=true
+      fi
+      IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+      CACHE=""
+      if [ -n "$CI_REGISTRY_IMAGE" ]; then
+        mkdir -p ~/.docker
+        AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+        printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > ~/.docker/config.json
+        # Every branch reads the build cache; only the default branch writes it.
+        CACHE="--import-cache type=registry,ref=$CI_REGISTRY_IMAGE:buildcache"
+        if [ "$VPS_BUILD_CACHE" = none ]; then
+          CACHE="--no-cache"
+        elif [ "$PUSH" = true ]; then
+          CACHE="$CACHE --export-cache type=registry,ref=$CI_REGISTRY_IMAGE:buildcache,mode=max"
+        fi
+      fi
+      echo "==> building $IMAGE (push=$PUSH)"
+      buildctl-daemonless.sh build --frontend dockerfile.v0 \
+        --local context="$[[ inputs.context ]]" --local dockerfile="$(dirname "$DF")" \
+        --opt filename="$(basename "$DF")" \
+        --opt build-arg:VCS_REF="$CI_COMMIT_SHORT_SHA" \
+        --opt label:org.opencontainers.image.version="$CI_COMMIT_SHORT_SHA" \
+        --opt label:org.opencontainers.image.revision="$CI_COMMIT_SHA" \
+        --opt label:org.opencontainers.image.source="$CI_PROJECT_URL" \
+        --output "type=image,name=$IMAGE,push=$PUSH" $CACHE
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $CI_COMMIT_BRANCH
+
+# ---------------------------------------------------------------- deploy (runs ON the host)
+
+.vps-host:
+  stage: deploy
+  tags:
+    - $[[ inputs.runner_tag ]]
+  resource_group: vps-$CI_PROJECT_PATH_SLUG
+  environment:
+    name: $[[ inputs.environment ]]
+    url: $[[ inputs.environment_url ]]
+  before_script:
+    - |
+      # Per-job registry login: deleted in after_script, never written to ~/.docker.
+      export DOCKER_CONFIG="$CI_PROJECT_DIR/.vps-docker"
+      mkdir -p "$DOCKER_CONFIG"
+  after_script:
+    - rm -rf "$CI_PROJECT_DIR/.vps-docker"
+
+.vps-deploy-script: &vps-deploy-script
+  - |
+    set -eu
+    log()  { echo "[$(date +'%F %T')] $*"; }
+    fail() { echo "ERROR: $*" >&2; exit 1; }
+    health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$VPS_CONTAINER" 2>/dev/null || echo missing; }
+
+    VERSION="${VPS_VERSION:-$CI_COMMIT_SHORT_SHA}"
+    IMAGE="$CI_REGISTRY_IMAGE:$VERSION"
+    [ -d "$VPS_APP_DIR" ]      || fail "$VPS_APP_DIR does not exist on this host"
+    [ -f "$VPS_APP_DIR/.env" ] || fail "$VPS_APP_DIR/.env is missing"
+    [ -f "$VPS_COMPOSE_FILE" ] || fail "$VPS_COMPOSE_FILE is not in the repo"
+    if [ -n "$VPS_NETWORK" ]; then
+      docker network inspect "$VPS_NETWORK" >/dev/null 2>&1 || fail "Docker network $VPS_NETWORK is missing"
+    fi
+
+    echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY" >/dev/null
+    log "Pulling $IMAGE"
+    docker pull -q "$IMAGE" >/dev/null || fail "no image $IMAGE in the registry (did vps:build run for this commit?)"
+
+    # Remember what runs now, to roll back to it.
+    PREV_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$VPS_CONTAINER" 2>/dev/null || true)"
+    cd "$VPS_APP_DIR"
+    [ -f docker-compose.yml ] && cp -p docker-compose.yml docker-compose.yml.prev
+    install -m 0644 "$CI_PROJECT_DIR/$VPS_COMPOSE_FILE" docker-compose.yml
+    export COMPOSE_PROJECT_NAME="$CI_PROJECT_NAME"
+
+    up() { REGISTRY_IMAGE="$1" APP_VERSION="$2" docker compose up -d --remove-orphans; }
+    wait_healthy() {
+      t=0
+      while [ "$t" -lt "$VPS_HEALTH_TIMEOUT" ]; do
+        s="$(health)"
+        case "$s" in
+          healthy) return 0 ;;
+          running) [ "$t" -ge 15 ] && return 0 ;;   # no HEALTHCHECK: running for 15 s is enough
+          unhealthy|exited|dead) return 1 ;;
+        esac
+        sleep 5; t=$((t + 5))
+      done
+      return 1
+    }
+
+    log "Deploying $IMAGE"
+    up "$CI_REGISTRY_IMAGE" "$VERSION"
+    if wait_healthy; then
+      log "Healthy ($(health)). $VPS_CONTAINER runs $IMAGE"
+      docker compose ps
+      docker image prune -f >/dev/null 2>&1 || true
+      exit 0
+    fi
+
+    log "$VPS_CONTAINER is $(health); last log lines:"
+    docker logs --tail 80 "$VPS_CONTAINER" 2>&1 || true
+    case "$PREV_IMAGE" in
+      ""|"$IMAGE") fail "deploy failed and there is no earlier image to roll back to" ;;
+    esac
+    log "Rolling back to $PREV_IMAGE"
+    [ -f docker-compose.yml.prev ] && cp -p docker-compose.yml.prev docker-compose.yml
+    up "${PREV_IMAGE%:*}" "${PREV_IMAGE##*:}" || true
+    wait_healthy && log "Rollback healthy: $VPS_CONTAINER runs $PREV_IMAGE" || log "Rollback is not healthy either: check the host"
+    fail "deploy of $IMAGE failed; rolled back to $PREV_IMAGE"
+
+vps:deploy:
+  extends: .vps-host
+  needs: ["vps:build"]
+  script: *vps-deploy-script
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $VPS_DEPLOY_MODE == "auto"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+# Run with VPS_VERSION=<sha8> of an image that was built before (see the registry or vps:status).
+vps:rollback:
+  extends: .vps-host
+  needs: []
+  script:
+    - '[ -n "${VPS_VERSION:-}" ] || { echo "Set VPS_VERSION=<sha8> when you run this job"; exit 1; }'
+    - *vps-deploy-script
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+# ---------------------------------------------------------------- day-to-day buttons
+
+.vps-ops:
+  extends: .vps-host
+  needs: []
+  variables:
+    GIT_STRATEGY: none
+  environment:
+    name: $[[ inputs.environment ]]
+    action: access
+  rules:
+    - !reference [.vps-no-mr-pipeline, rules]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+
+vps:status:
+  extends: .vps-ops
+  script:
+    - cd "$VPS_APP_DIR" && COMPOSE_PROJECT_NAME="$CI_PROJECT_NAME" docker compose ps
+    - docker inspect -f 'image={{.Config.Image}} started={{.State.StartedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$VPS_CONTAINER"
+    - 'echo "Images on this host (roll back with VPS_VERSION=<tag>):"; docker image ls "$CI_REGISTRY_IMAGE" --format "  {{.Tag}}  {{.CreatedSince}}"'
+
+vps:logs:
+  extends: .vps-ops
+  script:
+    - docker logs --tail "${VPS_TAIL:-300}" ${VPS_SINCE:+--since "$VPS_SINCE"} "$VPS_CONTAINER" 2>&1
+
+vps:restart:
+  extends: .vps-ops
+  script:
+    - docker restart "$VPS_CONTAINER"
+    - |
+      for i in $(seq 1 60); do
+        s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$VPS_CONTAINER")
+        [ "$s" = healthy ] && { echo "healthy"; exit 0; }
+        [ "$s" = running ] && [ "$i" -ge 3 ] && { echo "running (no HEALTHCHECK)"; exit 0; }
+        sleep 5
+      done
+      echo "not healthy after 300 s: $s"; exit 1

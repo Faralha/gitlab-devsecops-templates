@@ -1,0 +1,12 @@
+# Pipeline of the component repo itself: publish a CI/CD Catalog release for every tag.
+# The project must be marked as a CI/CD Catalog project (Settings > General > Visibility).
+create-release:
+  stage: deploy
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0
+  tags: [build]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/
+  script: echo "Releasing $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "Release $CI_COMMIT_TAG of <group>/gitlab-devsecops-templates"

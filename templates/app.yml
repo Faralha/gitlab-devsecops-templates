@@ -1,0 +1,324 @@
+spec:
+  description: Test, build and deploy one repo on the MCI platform (staging + prod).
+  inputs:
+    stack:
+      description: Default test toolchain when test_command is empty.
+      options: [node, python, go, other]
+      default: other
+    test:
+      description: >
+        dockerfile = run `docker build --target test` (any language);
+        command = run test_command (or the stack default) in test_image;
+        none = skip tests.
+      options: [dockerfile, command, none]
+      default: command
+    test_command:
+      description: Overrides the stack default test command.
+      default: ""
+    test_image:
+      description: Image for test and lint jobs. Empty = stack default.
+      default: ""
+    test_services:
+      description: 'GitLab CI services for the test job, for example [{name: "postgres:16", alias: postgres}]'
+      type: array
+      default: []
+    lint_command:
+      description: Optional lint command, run in the test image. Empty = no lint job.
+      default: ""
+    dockerfile:
+      default: Dockerfile
+    context:
+      default: "."
+    secret_scan:
+      type: boolean
+      default: true
+    staging_deploy:
+      description: auto = every push to staging deploys; manual = click to deploy.
+      options: [auto, manual]
+      default: auto
+---
+# Everything below runs the same way for every repo. Change it here, release a new tag,
+# and every repo pinned to that major version picks it up on its next pipeline.
+
+variables:
+  MCI_STACK: $[[ inputs.stack ]]
+  MCI_TEST_MODE: $[[ inputs.test ]]
+  MCI_TEST_COMMAND: $[[ inputs.test_command ]]
+  MCI_TEST_IMAGE_INPUT: $[[ inputs.test_image ]]
+  MCI_LINT_COMMAND: $[[ inputs.lint_command ]]
+  MCI_STAGING_DEPLOY: $[[ inputs.staging_deploy ]]
+  MCI_SECRET_SCAN: "$[[ inputs.secret_scan ]]"
+
+# Jobs run in branch pipelines only. Without this, a branch with an open merge request gets
+# a second, merge request pipeline that repeats the checks; the merge request already shows
+# the branch pipeline.
+.mci-no-mr-pipeline:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+
+# Picks the test/lint image: test_image input, else the stack default.
+.mci-test-image:
+  rules:
+    - if: $MCI_TEST_IMAGE_INPUT
+      variables: {MCI_TEST_IMAGE: "$[[ inputs.test_image ]]"}
+    - if: $MCI_STACK == "node"
+      variables: {MCI_TEST_IMAGE: "node:24-alpine"}
+    - if: $MCI_STACK == "python"
+      variables: {MCI_TEST_IMAGE: "python:3.12-slim"}
+    - if: $MCI_STACK == "go"
+      variables: {MCI_TEST_IMAGE: "golang:1.25"}
+    - when: on_success
+      variables: {MCI_TEST_IMAGE: "alpine:3.22"}
+
+.mci-buildkit:
+  image:
+    name: moby/buildkit:v0.16.0-rootless
+    entrypoint: [""]
+  tags: [build]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+  before_script:
+    - |
+      # The GitLab registry uses a self-signed certificate; the build runner mounts its CA here.
+      if [ -f /etc/mci/gitlab-registry-ca.crt ]; then
+        mkdir -p ~/.config/buildkit
+        printf '[registry."%s"]\n  ca = ["/etc/mci/gitlab-registry-ca.crt"]\n' "$CI_REGISTRY" > ~/.config/buildkit/buildkitd.toml
+      fi
+      # Each repo pushes to its own GitLab registry with the job's own credentials.
+      MCI_IMAGE="$CI_REGISTRY_IMAGE"
+      MCI_DOCKERFILE_DIR=$(dirname "$[[ inputs.dockerfile ]]")
+      MCI_DOCKERFILE_NAME=$(basename "$[[ inputs.dockerfile ]]")
+
+mci:secret-scan:
+  stage: test
+  image:
+    name: trufflesecurity/trufflehog:3.93.4
+    entrypoint: [""]
+  # General runner: the scan needs no buildkit privileges and should not wait for a build slot.
+  tags: [docker]
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - |
+      if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+         && git cat-file -e "$CI_COMMIT_BEFORE_SHA" 2>/dev/null; then
+        trufflehog git file://. --since-commit "$CI_COMMIT_BEFORE_SHA" --only-verified --fail --no-update
+      else
+        trufflehog filesystem . --only-verified --fail --no-update
+      fi
+  rules:
+    - !reference [.mci-no-mr-pipeline, rules]
+    - if: $MCI_SECRET_SCAN == "true"
+
+mci:lint:
+  stage: test
+  image: $MCI_TEST_IMAGE
+  tags: [build]
+  script:
+    - sh -c "$MCI_LINT_COMMAND"
+  rules:
+    - !reference [.mci-no-mr-pipeline, rules]
+    - if: $MCI_LINT_COMMAND == null || $MCI_LINT_COMMAND == ""
+      when: never
+    - !reference [.mci-test-image, rules]
+
+mci:test:
+  stage: test
+  image: $MCI_TEST_IMAGE
+  tags: [build]
+  services: $[[ inputs.test_services ]]
+  script:
+    - |
+      set -e
+      mkdir -p reports
+      if [ -n "$MCI_TEST_COMMAND" ]; then
+        echo "==> running test_command"
+        sh -c "$MCI_TEST_COMMAND"
+        exit 0
+      fi
+      case "$MCI_STACK" in
+        node)
+          if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile && pnpm test
+          elif [ -f yarn.lock ]; then corepack enable && yarn install --frozen-lockfile && yarn test
+          else npm ci && npm test; fi ;;
+        python)
+          if [ -f uv.lock ]; then pip install --quiet uv && uv sync --frozen && uv run pytest --junitxml=reports/junit.xml
+          elif [ -f poetry.lock ]; then pip install --quiet poetry && poetry install && poetry run pytest --junitxml=reports/junit.xml
+          elif [ -f requirements.txt ]; then pip install --quiet -r requirements.txt pytest && pytest --junitxml=reports/junit.xml
+          else echo "no uv.lock, poetry.lock or requirements.txt: set test_command"; exit 1; fi ;;
+        go)
+          go test ./... ;;
+        *)
+          echo "WARNING: stack is 'other' and test_command is empty, so no tests ran."
+          echo "Set test_command, set stack, or use test: dockerfile with a 'test' stage in the Dockerfile." ;;
+      esac
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: reports/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: reports/coverage.xml
+  rules:
+    - !reference [.mci-no-mr-pipeline, rules]
+    - if: $MCI_TEST_MODE != "command"
+      when: never
+    - !reference [.mci-test-image, rules]
+
+mci:test-dockerfile:
+  stage: test
+  extends: .mci-buildkit
+  script:
+    - |
+      echo "==> building the 'test' stage of $[[ inputs.dockerfile ]]"
+      buildctl-daemonless.sh build --frontend dockerfile.v0 \
+        --local context="$[[ inputs.context ]]" --local dockerfile="$MCI_DOCKERFILE_DIR" \
+        --opt filename="$MCI_DOCKERFILE_NAME" --opt target=test
+  rules:
+    - !reference [.mci-no-mr-pipeline, rules]
+    - if: $MCI_TEST_MODE == "dockerfile"
+
+mci:build:
+  stage: test
+  extends: .mci-buildkit
+  needs:
+    - {job: "mci:test", optional: true}
+    - {job: "mci:test-dockerfile", optional: true}
+    - {job: "mci:lint", optional: true}
+    - {job: "mci:secret-scan", optional: true}
+  script:
+    - |
+      set -e
+      PUSH=false
+      if [ "$CI_COMMIT_BRANCH" = "staging" ] || [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        if [ -z "$CI_REGISTRY_IMAGE" ]; then
+          echo "ERROR: the Container Registry is turned off for this project (Settings > General > Visibility)."
+          exit 1
+        fi
+        PUSH=true
+      fi
+      CACHE=""
+      if [ -n "$CI_REGISTRY_IMAGE" ]; then
+        # CI_REGISTRY_USER / CI_REGISTRY_PASSWORD are GitLab's per-job credentials; they expire with the job.
+        mkdir -p ~/.docker
+        AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+        printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > ~/.docker/config.json
+        # Every branch reads the build cache; only staging and main write it.
+        CACHE="--import-cache type=registry,ref=$MCI_IMAGE:buildcache"
+        if [ "$PUSH" = true ]; then
+          CACHE="$CACHE --export-cache type=registry,ref=$MCI_IMAGE:buildcache,mode=max"
+        fi
+      fi
+      OUT="type=image,name=$MCI_IMAGE:$CI_COMMIT_SHORT_SHA,push=$PUSH"
+      echo "==> building $MCI_IMAGE:$CI_COMMIT_SHORT_SHA (push=$PUSH)"
+      buildctl-daemonless.sh build --frontend dockerfile.v0 \
+        --local context="$[[ inputs.context ]]" --local dockerfile="$MCI_DOCKERFILE_DIR" \
+        --opt filename="$MCI_DOCKERFILE_NAME" \
+        --opt build-arg:VCS_REF="$CI_COMMIT_SHORT_SHA" \
+        --output "$OUT" $CACHE
+  rules:
+    - if: $CI_COMMIT_BRANCH
+
+# ---------------------------------------------------------------- deploy
+# Runs on the deploy runner (shell on the server, protected branches only).
+# The job can only ask the engine; the engine checks who is asking with CI_JOB_TOKEN.
+
+.mci-deploy:
+  stage: deploy
+  tags: [deploy]
+  needs: ["mci:build"]
+  variables:
+    GIT_DEPTH: 1
+  script:
+    - mci-deploy bundle --env "$MCI_ENV" --out "$CI_PROJECT_DIR/.mci-bundle"
+    - echo "$CI_JOB_TOKEN" | sudo -n /usr/local/bin/mci-deploy apply --env "$MCI_ENV" --bundle "$CI_PROJECT_DIR/.mci-bundle"
+  after_script:
+    - rm -rf "$CI_PROJECT_DIR/.mci-bundle"
+  resource_group: mci-$CI_PROJECT_PATH_SLUG
+
+mci:deploy:staging:
+  extends: .mci-deploy
+  variables:
+    MCI_ENV: staging
+  environment:
+    name: staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == "staging" && $MCI_STAGING_DEPLOY == "manual"
+      when: manual
+    - if: $CI_COMMIT_BRANCH == "staging"
+
+mci:deploy:prod:
+  extends: .mci-deploy
+  variables:
+    MCI_ENV: prod
+  environment:
+    name: prod
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+
+# ---------------------------------------------------------------- ops
+# Manual buttons for developers. Prod buttons exist only in pipelines of the protected branch
+# main, so only users allowed to merge into main can run them.
+#   status / logs / restart / start / stop: one click (service app). DataDock runs these same
+#   jobs for its buttons, so keep their names.
+#   mci:ops:<env>: set MCI_OP when you run it:
+#     MCI_OP=logs     MCI_SERVICE=app MCI_TAIL=500 MCI_SINCE=30m
+#     MCI_OP=start|stop|restart  MCI_SERVICE=app|<extra service>
+#     MCI_OP=run      MCI_JOB=<name from jobs: in mci.yml>
+#     MCI_OP=rollback MCI_SHA=<8-character commit of a kept release>
+
+.mci-ops:
+  stage: deploy
+  tags: [deploy]
+  needs: []
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - |
+      set -e
+      OP="${MCI_OP:-status}"
+      set -- "$OP" --env "$MCI_ENV"
+      case "$OP" in
+        status) ;;
+        logs) set -- "$@" --service "${MCI_SERVICE:-app}" --tail "${MCI_TAIL:-300}"
+              [ -n "$MCI_SINCE" ] && set -- "$@" --since "$MCI_SINCE" ;;
+        start|stop|restart) set -- "$@" --service "${MCI_SERVICE:-app}" ;;
+        run) [ -n "$MCI_JOB" ] || { echo "set MCI_JOB"; exit 1; }; set -- "$@" --job "$MCI_JOB" ;;
+        rollback) [ -n "$MCI_SHA" ] || { echo "set MCI_SHA"; exit 1; }; set -- "$@" --to "$MCI_SHA" ;;
+        *) echo "unknown MCI_OP '$OP' (status, logs, start, stop, restart, run, rollback)"; exit 1 ;;
+      esac
+      echo "$CI_JOB_TOKEN" | sudo -n /usr/local/bin/mci-deploy "$@"
+
+.mci-ops-staging:
+  extends: .mci-ops
+  variables: {MCI_ENV: staging}
+  environment: {name: staging, action: access}
+  rules:
+    - if: $CI_COMMIT_BRANCH == "staging"
+      when: manual
+      allow_failure: true
+
+.mci-ops-prod:
+  extends: .mci-ops
+  variables: {MCI_ENV: prod}
+  environment: {name: prod, action: access}
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: true
+
+"mci:ops:staging:status":  {extends: .mci-ops-staging, variables: {MCI_OP: status}}
+"mci:ops:staging:logs":    {extends: .mci-ops-staging, variables: {MCI_OP: logs}}
+"mci:ops:staging:restart": {extends: .mci-ops-staging, variables: {MCI_OP: restart}}
+"mci:ops:staging:start":   {extends: .mci-ops-staging, variables: {MCI_OP: start}}
+"mci:ops:staging:stop":    {extends: .mci-ops-staging, variables: {MCI_OP: stop}}
+"mci:ops:staging":         {extends: .mci-ops-staging}
+"mci:ops:prod:status":     {extends: .mci-ops-prod, variables: {MCI_OP: status}}
+"mci:ops:prod:logs":       {extends: .mci-ops-prod, variables: {MCI_OP: logs}}
+"mci:ops:prod:restart":    {extends: .mci-ops-prod, variables: {MCI_OP: restart}}
+"mci:ops:prod:start":      {extends: .mci-ops-prod, variables: {MCI_OP: start}}
+"mci:ops:prod:stop":       {extends: .mci-ops-prod, variables: {MCI_OP: stop}}
+"mci:ops:prod":            {extends: .mci-ops-prod}

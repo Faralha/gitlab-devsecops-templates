@@ -1,0 +1,304 @@
+variables:
+  SONAR_IMAGE: "sonarsource/sonar-scanner-cli:latest"
+
+stages:
+  - test
+  # - lint
+  - secret_scan
+  - sast
+  - sonar_check
+
+.determine_environment: &determine_environment
+  before_script:
+    - |
+      CLEAN_BRANCH=$(echo "$CI_COMMIT_BRANCH" | tr '[:upper:]' '[:lower:]')
+      PROJECT_NAME="$CI_PROJECT_NAME"
+
+      if [[ "$CI_COMMIT_BRANCH" =~ ^dev_ ]]; then
+        export DEPLOY_ENV="dev"
+        export ENV_NAME="development"
+        export SONAR_QUALITY_GATE_WAIT="false"
+        
+      elif [[ "$CI_COMMIT_BRANCH" == "staging" ]]; then
+        export DEPLOY_ENV="stage"
+        export ENV_NAME="staging"
+        export SONAR_QUALITY_GATE_WAIT="true"
+        
+      elif [[ "$CI_COMMIT_BRANCH" == "main" ]]; then
+        export DEPLOY_ENV="prod"
+        export ENV_NAME="production"
+        export SONAR_QUALITY_GATE_WAIT="true"
+        
+      else
+        echo "⚠️ Branch $CI_COMMIT_BRANCH tidak sesuai pola standar (dev_*, staging, main)"
+        echo "Pipeline akan tetap berjalan untuk quality checks"
+        export DEPLOY_ENV="dev"
+        export ENV_NAME="development"
+        export SONAR_QUALITY_GATE_WAIT="false"
+      fi
+
+      echo "DEPLOY_ENV=$DEPLOY_ENV" > deploy.env
+      echo "ENV_NAME=$ENV_NAME" >> deploy.env
+      echo "SONAR_QUALITY_GATE_WAIT=$SONAR_QUALITY_GATE_WAIT" >> deploy.env
+      echo "CI_COMMIT_BRANCH=$CI_COMMIT_BRANCH" >> deploy.env
+
+.test_template: &test_template
+  stage: test
+  image: ghcr.io/cirruslabs/flutter:latest
+  tags:
+    - docker
+  script:
+    - echo "⚙️ Flutter Environment Setup..."
+    - flutter --version
+    - flutter doctor -v
+    - echo "📦 Getting Flutter Dependencies..."
+    - flutter pub get
+    - echo "🔍 Running Flutter Analyzer..."
+    - flutter analyze || echo "⚠️ Analyzer warnings found, continuing..."
+    - echo "🧪 Running Flutter Tests with Coverage..."
+    - |
+      if [ -d "test" ]; then
+        flutter test --coverage --reporter expanded || echo "⚠️ Tests failed, continuing..."
+      else
+        echo "⚠️ No test directory found, skipping tests..."
+        mkdir -p coverage
+        echo "" > coverage/lcov.info
+      fi
+    - echo "📊 Coverage Report Generated"
+    - if [ -f coverage/lcov.info ]; then cat coverage/lcov.info | head -20; fi
+
+  cache:
+    key: "flutter-${CI_PROJECT_ID}-${CI_COMMIT_REF_SLUG}"
+    paths:
+      - .dart_tool/
+      - .pub-cache/
+    policy: pull-push
+  artifacts:
+    paths:
+      - coverage/
+    expire_in: 1 hour
+    when: always
+  timeout: 15m
+
+test_dev:
+  <<: *test_template
+  rules:
+    - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+
+test_stage:
+  <<: *test_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+test_prod:
+  <<: *test_template
+  script:
+    - echo "⚙️ Flutter Environment Setup..."
+    - flutter --version
+    - flutter doctor -v
+    - echo "📦 Getting Flutter Dependencies..."
+    - flutter pub get
+    - echo "🔍 Running Flutter Analyzer..."
+    - flutter analyze
+    - echo "🧪 Running Flutter Tests with Coverage..."
+    - |
+      if [ -d "test" ]; then
+        flutter test --coverage --reporter expanded
+      else
+        echo "⚠️ No test directory found, skipping tests..."
+        mkdir -p coverage
+        echo "" > coverage/lcov.info
+      fi
+    - echo "📊 Coverage Report Generated"
+    - if [ -f coverage/lcov.info ]; then cat coverage/lcov.info | head -20; fi
+  allow_failure: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ─── Lint ────────────────────────────────────────────────────────────────────
+# Disabled - Version Mismatch Issues & GHCR Auth Problems
+# .lint_template: &lint_template
+#   stage: lint
+#   image: ghcr.io/cirruslabs/flutter:latest
+#   tags:
+#     - docker
+#   script:
+#     - echo "📦 Getting Flutter Dependencies..."
+#     - flutter pub get
+#     - echo "🔍 Running Flutter Analyze (style & logic check)..."
+#     - flutter analyze --fatal-infos --fatal-warnings
+#     - echo "🎨 Checking Dart formatting..."
+#     - dart format --set-exit-if-changed .
+#   cache:
+#     key: "flutter-${CI_PROJECT_ID}-${CI_COMMIT_REF_SLUG}"
+#     paths:
+#       - .dart_tool/
+#       - .pub-cache/
+#     policy: pull
+#   allow_failure: false
+#   timeout: 10m
+
+# lint_dev:
+#   <<: *lint_template
+#   rules:
+#     - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+
+# lint_stage:
+#   <<: *lint_template
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "staging"'
+
+# lint_prod:
+#   <<: *lint_template
+#   rules:
+#     - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ─── Secret Scanning (TruffleHog) ────────────────────────────────────────────
+.trufflehog_template: &trufflehog_template
+  stage: secret_scan
+  image:
+    name: trufflesecurity/trufflehog:3.93.4
+    entrypoint: [""]
+  tags:
+    - docker
+  script:
+    - echo "🔐 Running TruffleHog secret scanning..."
+    - trufflehog git file://. --since-commit HEAD~1 --only-verified --fail
+  allow_failure: false
+  timeout: 10m
+
+trufflehog_dev:
+  <<: *trufflehog_template
+  allow_failure: true
+  rules:
+    - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+
+trufflehog_stage:
+  <<: *trufflehog_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+trufflehog_prod:
+  <<: *trufflehog_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ─── SAST (Semgrep) ───────────────────────────────────────────────────────────
+.semgrep_template: &semgrep_template
+  stage: sast
+  image: semgrep/semgrep:1.152.0
+  tags:
+    - docker
+  script:
+    - echo "🛡️ Running Semgrep security pattern matching..."
+    - semgrep scan --config=auto --error --json --output=semgrep-report.json .
+  artifacts:
+    paths:
+      - semgrep-report.json
+    expire_in: 1 week
+    when: always
+  allow_failure: false
+  timeout: 15m
+
+semgrep_dev:
+  <<: *semgrep_template
+  allow_failure: true
+  rules:
+    - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+
+semgrep_stage:
+  <<: *semgrep_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+semgrep_prod:
+  <<: *semgrep_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ─── SAST (Trivy FS) ──────────────────────────────────────────────────────────
+.trivy_fs_template: &trivy_fs_template
+  stage: sast
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  script:
+    - echo "🔍 Running Trivy filesystem scan (HIGH & CRITICAL only)..."
+    - trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --format json --output trivy-fs-report.json .
+    - trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 1 .
+  artifacts:
+    paths:
+      - trivy-fs-report.json
+    expire_in: 1 week
+    when: always
+  allow_failure: false
+  timeout: 15m
+
+trivy_fs_dev:
+  <<: *trivy_fs_template
+  allow_failure: true
+  rules:
+    - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+
+trivy_fs_stage:
+  <<: *trivy_fs_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+
+trivy_fs_prod:
+  <<: *trivy_fs_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+.sonar_template: &sonar_template
+  stage: sonar_check
+  image: ${SONAR_IMAGE}
+  <<: *determine_environment
+  script:
+    - source deploy.env
+    - |
+      echo "Running SonarQube analysis for $ENV_NAME..."
+
+      sonar-scanner \
+        -Dsonar.projectKey=${CI_PROJECT_NAME}-${DEPLOY_ENV} \
+        -Dsonar.projectName="${CI_PROJECT_NAME} (${ENV_NAME})" \
+        -Dsonar.projectVersion=${CI_COMMIT_SHORT_SHA} \
+        -Dsonar.host.url=${SONAR_HOST_URL} \
+        -Dsonar.token=${SONAR_TOKEN} \
+        -Dsonar.qualitygate.wait=${SONAR_QUALITY_GATE_WAIT} \
+        -Dsonar.qualitygate.timeout=300 \
+        -Dsonar.scm.disabled=true
+  cache:
+    key: "sonar-cache-${CI_PROJECT_ID}-${CI_COMMIT_REF_SLUG}"
+    paths:
+      - .sonar/cache
+      - .scannerwork
+    policy: pull-push
+  tags:
+    - docker
+  allow_failure: true
+  artifacts:
+    paths:
+      - deploy.env
+    expire_in: 1 hour
+
+sonar_check_dev:
+  <<: *sonar_template
+  rules:
+    - if: "$CI_COMMIT_BRANCH =~ /^dev_.*/"
+      when: on_success
+
+sonar_check_stage:
+  <<: *sonar_template
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "staging"'
+      when: on_success
+
+sonar_check_prod:
+  <<: *sonar_template
+  allow_failure: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
